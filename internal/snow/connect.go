@@ -5,12 +5,13 @@ package snow
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/bashfulrobot/snowstorm/internal/credcache"
-	_ "github.com/bashfulrobot/snowstorm/internal/gosnowflake" // registers the "snowflake" database/sql driver
+	"github.com/bashfulrobot/snowstorm/internal/gosnowflake" // also registers the "snowflake" database/sql driver
 )
 
 // Env vars read by gosnowflake's internal connections.toml loader.
@@ -91,15 +92,33 @@ func Connect(ctx context.Context, opts Options) (*sql.DB, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	if err := db.PingContext(pingCtx); err != nil {
+	if err := pingWithRetry(ctx, db.PingContext, timeout); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("snow: connect %q: %w", connectionLabel(opts.ConnectionName), err)
 	}
 
 	return db, nil
+}
+
+// errCodeInvalidIDToken is the server's "The provided ID Token is invalid".
+const errCodeInvalidIDToken = 390195
+
+// pingWithRetry pings, and pings once more if the server rejected the cached
+// SSO ID token. The driver deletes the token on that failure, so the second
+// attempt goes to the browser. Each attempt gets its own timeout.
+func pingWithRetry(ctx context.Context, ping func(context.Context) error, timeout time.Duration) error {
+	attempt := func() error {
+		pingCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return ping(pingCtx)
+	}
+
+	err := attempt()
+	var sfErr *gosnowflake.SnowflakeError
+	if errors.As(err, &sfErr) && sfErr.Number == errCodeInvalidIDToken {
+		return attempt()
+	}
+	return err
 }
 
 func connectionLabel(name string) string {
